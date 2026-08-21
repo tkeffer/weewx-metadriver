@@ -1,8 +1,9 @@
 # MetaDriver
 
 `MetaDriver` is a WeeWX driver that lets you run multiple station drivers
-concurrently. It presents one console-like device to the engine and serializes
-all child loop packets into the normal WeeWX processing pipeline.
+concurrently. It presents one device to the engine that looks like any other
+WeeWX driver, then serializes all child loop packets into the normal WeeWX
+processing pipeline.
 
 ## Installation
 
@@ -46,27 +47,26 @@ The first station type in `station_types` is the primary station. The meta
 driver will use all its member functions, such as `getTime()`, `setTime()`, and
 `getArchiveRecord()`, *except* `genLoopPackets()`.
 
-## Loop packets and provenance
+## `genLoopPackets()`
 
 Each child has its own worker and writes to a shared queue. The engine receives
 packets in worker arrival order, serializes them, then passes them on to the
 regular WeeWX pipeline.
 
 Every published packet contains a `source` key whose value is the station type,
-such as `Vantage` or `Simulator`.
-
+such as `Vantage` or `Simulator`, allowing you to disambiguate where multiple
+packets came from.
 
 ## Failures and shutdown
 
-Initialization and runtime failures are logged with the configured child station
-name. A failed child is removed from the live stream while healthy children
-continue to run. If every initialized child fails, the composite raises a
-terminal WeeWX I/O error rather than returning an empty stream forever. Failed
-children are not restarted automatically. This is something we hope to add some
-day!
+Initialization and runtime failures are logged with the child station name. If a
+child fails permanently, it is removed from the live stream while healthy
+children continue to run. If every child fails, the meta driver raises a WeeWX
+I/O error rather than returning an empty stream forever. Failed children are not
+restarted automatically. This is something we hope to add some day!
 
-On shutdown, `MetaDriver` calls the available `closePort()` operation on every
-child, signals all workers, and performs bounded joins.
+On shutdown, `MetaDriver` calls `closePort()` operation on every child, signals
+all workers, and performs thread joins.
 
 I believe that any WeeWX driver can be used as a child driver. If not, let me
 know!
@@ -77,7 +77,7 @@ Only the primary driver is used for `genArchiveRecords()`. That means historical
 archive records will be retrieved only from the primary driver. If the other
 drivers are capable of hardware record generation, they will not be polled.
 
-Only the time on the primary driver will be set.
+Only the time on the primary driver will be set and read.
 
 # License & Copyright
 
