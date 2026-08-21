@@ -1,6 +1,6 @@
 # MetaDriver
 
-`MetaDriver` is a WeeWX driver that lets one run multiple station drivers
+`MetaDriver` is a WeeWX driver that lets you run multiple station drivers
 concurrently. It presents one console-like device to the engine and serializes
 all child loop packets into the normal WeeWX processing pipeline.
 
@@ -8,14 +8,17 @@ all child loop packets into the normal WeeWX processing pipeline.
 
 Install like any other driver:
 
-    weectl extension install 
+    weectl extension install https://github.com/tkeffer/weewx-metadriver/archive/refs/heads/master.zip
+    weectl station reconfigure --no-prompt --driver=user.metadriver
 
 ## Configuration
 
-Set the station type to `MetaDriver`, then add a `[MetaDriver]` stanza. The
+While the installation process will put a `[MetaDriver]` stanza in your
+configuration file, you must do the rest of the configuration manually. The
 `station_types` option should be filled in with a comma-separated list of
-station types. Each type must exist as a top-level station stanza, and each
-stanza must contain its normal `driver` option. For example:
+station types that you wish to run. Each type must exist as a top-level station
+stanza, and each stanza must contain its normal `driver` option. For example, to
+run both the Vantage driver and the Simulator driver:
 
 ``` ini
 [Station]
@@ -24,7 +27,7 @@ stanza must contain its normal `driver` option. For example:
 [MetaDriver]
     # The first entry is the primary station.
     station_types = Vantage, Simulator
-    driver = weewx.drivers.metadriver
+    driver = user.metadriver
 
 [Vantage]
     # Configure the Vantage station as usual.
@@ -37,18 +40,11 @@ stanza must contain its normal `driver` option. For example:
     ...
 ```
 
-An empty
-`station_types` value, a missing child stanza, or a child stanza without a
-`driver` option are all configuration errors. The utility `weectl station` can
-create the `[MetaDriver]` stanza, but any child stanzas and their hardware
-settings must still be done manually.
-
 ## Primary station
 
 The first station type in `station_types` is the primary station. The meta
-driver will use its `hardware_name`,
-`altitude_vt`, `archive_interval`, clock methods, and startup and archive record
-generators. Values for other stations are not used.
+driver will use all its member functions, such as `getTime()`, `setTime()`, and
+`getArchiveRecord()`, *except* `genLoopPackets()`.
 
 ## Loop packets and provenance
 
@@ -59,10 +55,6 @@ regular WeeWX pipeline.
 Every published packet contains a `source` key whose value is the station type,
 such as `Vantage` or `Simulator`.
 
-Child service callbacks are isolated. A child receives its own lifecycle events
-and its own loop packets through a private event-binding context before the
-packet is published to the main engine, so a service attached to one child does
-not process another child's loop packets.
 
 ## Failures and shutdown
 
@@ -74,8 +66,18 @@ children are not restarted automatically. This is something we hope to add some
 day!
 
 On shutdown, `MetaDriver` calls the available `closePort()` operation on every
-child, signals all workers, and performs bounded joins. Child drivers do not
-need any special changes to be used with the composite.
+child, signals all workers, and performs bounded joins.
+
+I believe that any WeeWX driver can be used as a child driver. If not, let me
+know!
+
+## Limitations
+
+Only the primary driver is used for `genArchiveRecords()`. That means historical
+archive records will be retrieved only from the primary driver. If the other
+drivers are capable of hardware record generation, they will not be polled.
+
+Only the time on the primary driver will be set.
 
 # License & Copyright
 

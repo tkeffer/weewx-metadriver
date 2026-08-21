@@ -36,29 +36,25 @@ def loader(config_dict, engine):
 
 
 # A command sent to a child's worker thread. 'kind' is one of _ChildWorker.START_LOOP,
-# _ChildWorker.CALL, or _ChildWorker.CLOSE. For CALL, 'method' names the attribute to fetch
-# (and, if callable, invoke with 'args'/'kwargs') on the child driver instance, and the
-# result (or exception) is delivered through 'response_queue'. So, an example
-# might be _Command(_ChildWorker.CALL, 'getTime', None, None, response_queue)
+# _ChildWorker.STOP_LOOP, _ChildWorker.CALL, or _ChildWorker.CLOSE. For CALL, 'method' names
+# the attribute to fetch (and, if callable, invoke with 'args'/'kwargs') on the child driver
+# instance, and the result (or exception) is delivered through 'response_queue'. So, an
+# example might be _Command(_ChildWorker.CALL, 'getTime', None, None, response_queue)
 _Command = collections.namedtuple('_Command', ['kind', 'method', 'args', 'kwargs',
-                                                'response_queue'])
+                                               'response_queue'])
 
 
 class _ChildWorker:
     """Owns a single child driver instance, together with the single thread that is allowed
     to interact with it.
 
-    The worker thread services CALL/CLOSE commands (delegated AbstractDevice calls) as soon
-    as it starts, but does not begin pulling packets from the child's genLoopPackets() until
-    it receives an explicit START_LOOP command. This lets housekeeping chores (getTime(),
-    archive_interval, genStartupRecords(), ...) run before any loop packets start flowing.
-    Once started, the loop tags each packet with the child's station type and pushes it to a
-    queue shared by all children of the enclosing MetaDriver, checking for CALL/CLOSE commands
-    in between packets. Because the loop and any delegated call both run on this one thread,
-    they never touch the driver instance concurrently.
+    The worker thread services CALL/CLOSE commands (delegated AbstractDevice calls) at any
+    time, but only pulls packets from the child's genLoopPackets() while it has been told to,
+    via START_LOOP/STOP_LOOP commands.
     """
 
     START_LOOP = 'START_LOOP'
+    STOP_LOOP = 'STOP_LOOP'
     CALL = 'CALL'
     CLOSE = 'CLOSE'
 
@@ -69,15 +65,15 @@ class _ChildWorker:
         self.merged_queue = merged_queue
         self.command_queue = queue.Queue()
         self.thread = threading.Thread(target=self._worker_loop,
-                                        name="MetaDriver-%s" % station_type,
-                                        daemon=True)
+                                       name="MetaDriver-%s" % station_type,
+                                       daemon=True)
 
     def start(self):
         self.thread.start()
 
     def call(self, method_name, *args, **kwargs):
         """Invoke a method (or fetch a property) on the child driver on the worker thread,
-        blocking until the result (or exception) is available."""
+        blocking until the result is available (or an exception is raised)."""
         response_queue = queue.Queue(maxsize=1)
         self.command_queue.put(_Command(self.CALL, method_name, args, kwargs, response_queue))
         ok, value = response_queue.get()
@@ -90,27 +86,36 @@ class _ChildWorker:
         self.command_queue.put(_Command(self.CLOSE, None, None, None, None))
 
     def start_loop(self):
-        """Ask the worker thread to start iterating the child's genLoopPackets()."""
+        """Ask the worker thread to (re)start pulling packets from the child's
+        genLoopPackets(). """
         self.command_queue.put(_Command(self.START_LOOP, None, None, None, None))
 
+    def stop_loop(self):
+        """Ask the worker thread to stop pulling packets from the child's genLoopPackets()."""
+        self.command_queue.put(_Command(self.STOP_LOOP, None, None, None, None))
+
     def _worker_loop(self):
-        # The loop is not started until an explicit START_LOOP command is received (sent by
-        # MetaDriver.genLoopPackets() the first time it is called). Until then, this thread
-        # only services CALL/CLOSE commands.
+        # loop_iter is the child driver's own genLoopPackets() generator. It is (re)created
+        # every time a START_LOOP command is received (unless the child has already failed),
+        # and is closed and discarded again as soon as a STOP_LOOP command arrives -- mirroring
+        # what happens to a single driver run directly, 'looping' says whether packets should
+        # currently be pulled from it; 'dead' says the child has failed and should not be retried
+        # again.
         loop_iter = None
-        loop_started = False
+        looping = False
+        dead = False
 
         while True:
-            if loop_iter is None:
-                # There is no active loop to feed. Block until a command arrives.
-                command = self.command_queue.get()
-            else:
+            if looping and loop_iter is not None:
                 # Check for a pending command without blocking, so as to not introduce
                 # any extra latency into the flow of loop packets.
                 try:
                     command = self.command_queue.get_nowait()
                 except queue.Empty:
                     command = None
+            else:
+                # There is no active loop to feed. Block until a command arrives.
+                command = self.command_queue.get()
 
             if command is not None:
                 if command.kind == self.CLOSE:
@@ -119,13 +124,24 @@ class _ChildWorker:
                 elif command.kind == self.CALL:
                     self._do_call(command)
                 elif command.kind == self.START_LOOP:
-                    if not loop_started:
-                        loop_started = True
+                    looping = True
+                    if loop_iter is None and not dead:
                         try:
                             loop_iter = self.driver.genLoopPackets()
                         except Exception as ex:
+                            dead = True
                             self._handle_loop_failure(ex)
-                            loop_iter = None
+                elif command.kind == self.STOP_LOOP:
+                    looping = False
+                    if loop_iter is not None:
+                        # Close and discard the generator.
+                        try:
+                            loop_iter.close()
+                        except Exception as ex:
+                            log.error("MetaDriver: error closing loop generator for "
+                                      "driver '%s': %s", self.station_type, ex)
+                            weeutil.logger.log_traceback(log.error, "    ****  ")
+                        loop_iter = None
                 else:
                     log.error("MetaDriver: unknown command '%s' for driver '%s'",
                               command.kind, self.station_type)
@@ -137,6 +153,7 @@ class _ChildWorker:
                 loop_iter = None
             except Exception as ex:
                 loop_iter = None
+                dead = True
                 self._handle_loop_failure(ex)
             else:
                 packet = dict(packet)
@@ -166,6 +183,7 @@ class _ChildWorker:
             # Fully drain generators (e.g., genArchiveRecords()) on this thread, so any
             # exception surfaces here, rather than on the caller's thread.
             if isinstance(result, types.GeneratorType):
+                # Not very happy about this, but I don't like passing a generator down the queue!
                 result = list(result)
             command.response_queue.put((True, result))
         except Exception as ex:
@@ -197,8 +215,6 @@ class MetaDriver(weewx.drivers.AbstractDevice):
         self._merged_queue = queue.Queue()
         self._workers = collections.OrderedDict()
         self._primary_worker = None
-        self._loop_started = False
-        self._loop_start_lock = threading.Lock()
 
         for i, station_type in enumerate(station_types):
             is_primary = (i == 0)
@@ -226,46 +242,49 @@ class MetaDriver(weewx.drivers.AbstractDevice):
                 self._primary_worker = worker
 
         # Now that every child has been successfully constructed, start their worker
-        # threads. Each thread only services CALL/CLOSE commands until genLoopPackets() is
-        # explicitly called below, so that housekeeping (getTime(), archive_interval,
-        # genStartupRecords(), ...) can safely happen first.
+        # threads.
         for worker in self._workers.values():
             worker.start()
 
     @property
     def hardware_name(self):
-        result = self._primary_worker.call('hardware_name')
-        return result
+        return self._primary_worker.call('hardware_name')
 
     @property
     def altitude_vt(self):
-        """Opportunistically pass through the primary driver's altitude, if it has one."""
         return self._primary_worker.call('altitude_vt')
 
     @property
     def archive_interval(self):
-        result = self._primary_worker.call('archive_interval')
-        return result
+        return self._primary_worker.call('archive_interval')
 
     def genLoopPackets(self):
         self._start_loop()
-        while True:
-            item = self._merged_queue.get()
-            if isinstance(item, BaseException):
-                raise item
-            yield item
+        try:
+            while True:
+                item = self._merged_queue.get()
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            # This runs whenever the generator is abandoned -- usually because WeeWX has
+            # broken out of the genLoopPackets() loop in order to perform end-of-cycle functions
+            # such as genArchiveRecords().
+            self._stop_loop()
 
     def _start_loop(self):
-        """Tell every child's worker thread to start iterating its genLoopPackets(). This is
-        done only once, no matter how many times genLoopPackets() itself is called (the engine
-        calls it repeatedly, once per archive cycle), so that housekeeping calls made before
-        the very first call (getTime(), archive_interval, genStartupRecords(), ...) are not
-        racing against loop packets."""
-        with self._loop_start_lock:
-            if not self._loop_started:
-                self._loop_started = True
-                for worker in self._workers.values():
-                    worker.start_loop()
+        """Tell every child's worker thread to (re)start pulling packets from its
+        genLoopPackets()."""
+        for worker in self._workers.values():
+            worker.start_loop()
+
+    def _stop_loop(self):
+        """Tell every child's worker thread to pause pulling packets from its
+        genLoopPackets(), without closing the driver. Called whenever MetaDriver's
+        genLoopPackets() generator is abandoned, so children don't keep producing packets
+        that nobody is consuming."""
+        for worker in self._workers.values():
+            worker.stop_loop()
 
     def genArchiveRecords(self, lastgood_ts):
         records = self._primary_worker.call('genArchiveRecords', lastgood_ts)
@@ -276,8 +295,7 @@ class MetaDriver(weewx.drivers.AbstractDevice):
         return iter(records)
 
     def getTime(self):
-        result = self._primary_worker.call('getTime')
-        return result
+        return self._primary_worker.call('getTime')
 
     def setTime(self):
         return self._primary_worker.call('setTime')
