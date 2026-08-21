@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import weewx
 import weewx.drivers
-import weewx.drivers.metadriver as metadriver
+import user.metadriver as metadriver
 
 
 class FakeEngine:
@@ -33,7 +33,7 @@ class FakeEngine:
 
 class RecordingDriver(weewx.drivers.AbstractDevice):
     """A lightweight, fully-featured fake driver used to exercise MetaDriver without any
-    real hardware."""
+    real hardware. Could probably be used for other tests as well."""
 
     def __init__(self, station_type, fail_loop_after=None, start_blocked=False):
         self.station_type = station_type
