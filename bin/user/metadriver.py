@@ -107,8 +107,7 @@ class _ChildWorker:
 
         while True:
             if looping and loop_iter is not None:
-                # Check for a pending command without blocking, so as to not introduce
-                # any extra latency into the flow of loop packets.
+                # Check for a pending command without blocking.
                 try:
                     command = self.command_queue.get_nowait()
                 except queue.Empty:
@@ -156,7 +155,7 @@ class _ChildWorker:
                 dead = True
                 self._handle_loop_failure(ex)
             else:
-                packet = dict(packet)
+                # Add where the packet came from
                 packet['source'] = self.station_type
                 self.merged_queue.put(packet)
 
@@ -273,8 +272,7 @@ class MetaDriver(weewx.drivers.AbstractDevice):
             self._stop_loop()
 
     def _start_loop(self):
-        """Tell every child's worker thread to (re)start pulling packets from its
-        genLoopPackets()."""
+        """Tell every child's worker thread to start pulling packets from its genLoopPackets()."""
         for worker in self._workers.values():
             worker.start_loop()
 
