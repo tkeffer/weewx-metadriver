@@ -64,6 +64,10 @@ class _ChildWorker:
         self.is_primary = is_primary
         self.merged_queue = merged_queue
         self.command_queue = queue.Queue()
+        # closePort() can arrive from two directions, so make sure the child sees it
+        # only once.
+        self.close_lock = threading.Lock()
+        self.closed = False
         self.thread = threading.Thread(target=self._worker_loop,
                                        name="MetaDriver-%s" % station_type,
                                        daemon=True)
@@ -82,7 +86,15 @@ class _ChildWorker:
         raise value
 
     def close(self):
-        """Ask the worker thread to close the child driver and exit."""
+        """Close the child driver, then ask the worker thread to exit.
+
+        closePort() is called here rather than through the command queue. A driver
+        that blocks inside genLoopPackets() does not read that queue until it yields
+        a packet, and a driver waiting for hardware that pushes may not yield for
+        minutes. closePort() is what WeeWX itself calls from another thread to wake
+        such a driver up.
+        """
+        self._do_close()
         self.command_queue.put(_Command(self.CLOSE, None, None, None, None))
 
     def start_loop(self):
@@ -189,6 +201,11 @@ class _ChildWorker:
             command.response_queue.put((False, ex))
 
     def _do_close(self):
+        """Close the child driver, at most once."""
+        with self.close_lock:
+            if self.closed:
+                return
+            self.closed = True
         try:
             self.driver.closePort()
         except Exception as ex:
