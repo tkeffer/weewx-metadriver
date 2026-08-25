@@ -90,6 +90,18 @@ class RecordingDriver(weewx.drivers.AbstractDevice):
         self.block_event.set()
 
 
+class StuckDriver(RecordingDriver):
+    """A driver that does not release its loop when asked to close.
+
+    Hardware can wedge, and then there is nothing the driver can do about it. Used to
+    check that MetaDriver gives up on such a worker rather than waiting for good.
+    """
+
+    def closePort(self):
+        self.calls.append('closePort')
+        self.closed = True
+
+
 class BareDriver(weewx.drivers.AbstractDevice):
     """A fake driver that implements only what's needed to load and loop. Everything else is
     left to the AbstractDevice defaults, which raise NotImplementedError."""
@@ -501,7 +513,9 @@ class MetaDriverFailureTests(unittest.TestCase):
             meta.closePort()
 
     def test_close_port_warns_when_worker_exceeds_timeout(self):
-        first = RecordingDriver('First', start_blocked=True)
+        # A driver that stays blocked even after closePort(). One that releases its
+        # loop, as most do, no longer reaches the timeout at all.
+        first = StuckDriver('First', start_blocked=True)
         config = make_config(['First'])
         with patch_children({'First': static_loader(first)}):
             meta = metadriver.MetaDriver(config, FakeEngine())
@@ -523,3 +537,49 @@ class MetaDriverFailureTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class MetaDriverShutdownTests(unittest.TestCase):
+    """Test that closing reaches a child that is blocked inside its loop."""
+
+    def test_close_reaches_a_blocked_driver(self):
+        """A driver waiting for hardware does not read its command queue.
+
+        Drivers for hardware that pushes wait inside genLoopPackets() until something
+        arrives, which may be minutes. closePort() has to reach them anyway, or every
+        shutdown costs _JOIN_TIMEOUT per such driver.
+        """
+        blocked = RecordingDriver('Blocked', start_blocked=True)
+        config = make_config(['Blocked'])
+        with patch_children({'Blocked': static_loader(blocked)}):
+            meta = metadriver.MetaDriver(config, FakeEngine())
+
+        packets = meta.genLoopPackets()
+        next(packets)                      # the child is now waiting in its loop
+        start = time.time()
+        meta.closePort()
+        elapsed = time.time() - start
+
+        self.assertTrue(blocked.closed)
+        self.assertLess(elapsed, meta._JOIN_TIMEOUT)
+        self.assertFalse(list(meta._workers.values())[0].thread.is_alive())
+
+    def test_a_child_is_closed_once(self):
+        """close() and the CLOSE command must not both reach the driver."""
+        driver = RecordingDriver('Once')
+        config = make_config(['Once'])
+        with patch_children({'Once': static_loader(driver)}):
+            meta = metadriver.MetaDriver(config, FakeEngine())
+        meta.closePort()
+
+        self.assertEqual(1, driver.calls.count('closePort'))
+
+    def test_closing_twice_is_harmless(self):
+        driver = RecordingDriver('Twice')
+        config = make_config(['Twice'])
+        with patch_children({'Twice': static_loader(driver)}):
+            meta = metadriver.MetaDriver(config, FakeEngine())
+        meta.closePort()
+        meta.closePort()
+
+        self.assertEqual(1, driver.calls.count('closePort'))
